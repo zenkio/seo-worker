@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.robotparser
+import http.client
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
@@ -97,6 +98,17 @@ class DocumentParser(HTMLParser):
         return " ".join(self._text)
 
 
+DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; SEOWorker/0.1; +https://example.invalid/seo-worker)"
+
+
+def read_limited(response, limit: int) -> bytes:
+    """Read up to limit bytes, keeping partial bytes if the server drops the connection."""
+    try:
+        return response.read(limit)
+    except http.client.IncompleteRead as exc:
+        return bytes(exc.partial)
+
+
 class PoliteFetcher:
     def __init__(self, user_agent: str, delay: float, timeout: float, respect_robots: bool = True):
         self.user_agent = user_agent
@@ -128,10 +140,10 @@ class PoliteFetcher:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                status = response.status; final = response.geturl(); content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower(); body = response.read(2_000_000)
+                status = response.status; final = response.geturl(); content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower(); body = read_limited(response, 2_000_000)
         except urllib.error.HTTPError as exc:
             status = exc.code; final = exc.geturl()
-            try: body = exc.read(2_000_000); content_type = exc.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            try: body = read_limited(exc, 2_000_000); content_type = exc.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             except Exception: pass
             error = str(exc)
         except Exception as exc: error = str(exc)
@@ -358,7 +370,7 @@ def content_gaps(cfg: dict, pages: List[Page]) -> list:
 
 def run(config_path: Path, output_dir: Path, repo: Optional[Path]=None, apply: bool=False) -> dict:
     cfg=read_config(config_path); site=cfg["site"]; crawl=cfg["crawl"]
-    agent=crawl.get("user_agent","SEOWorker/0.1 (+https://example.invalid/seo-worker)")
+    agent=crawl.get("user_agent",DEFAULT_USER_AGENT)
     f=PoliteFetcher(agent,float(crawl.get("delay_seconds",1)),float(crawl.get("timeout_seconds",15)),bool(crawl.get("respect_robots",True)))
     urls=discover_urls(site["url"],f,int(crawl["max_pages"]))
     pages=[]

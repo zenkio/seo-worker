@@ -87,3 +87,37 @@ class CanonicalMismatchTests(unittest.TestCase):
         cfg={"site":{"url":"https://e.com/"}}
         msgs=[i["message"] for i in audit([pg],cfg) if i["category"]=="canonical"]
         self.assertTrue(any("differs from the crawled URL" in m for m in msgs))
+
+
+class PartialReadTests(unittest.TestCase):
+    def test_incomplete_read_keeps_partial_bytes(self):
+        import http.client
+        from seo_worker.core import read_limited
+        class R:
+            def read(self, n): raise http.client.IncompleteRead(b"<title>Hi</title>", 100)
+        self.assertEqual(read_limited(R(), 10), b"<title>Hi</title>")
+
+    def test_fetch_parses_truncated_body(self):
+        import http.client
+        from unittest import mock
+        from seo_worker.core import PoliteFetcher
+        class Resp:
+            status = 200; headers = {"Content-Type": "text/html"}
+            def geturl(self): return "https://x.test/"
+            def read(self, n): raise http.client.IncompleteRead(b"<title>Partial</title>", 50)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        f = PoliteFetcher("ua", 0, 5, respect_robots=False)
+        with mock.patch("urllib.request.urlopen", return_value=Resp()):
+            page = f.fetch("https://x.test/")
+        self.assertEqual(page.title, "Partial")
+        self.assertEqual(page.status, 200)
+
+    def test_default_user_agent_is_browser_like(self):
+        from seo_worker.core import DEFAULT_USER_AGENT
+        self.assertTrue(DEFAULT_USER_AGENT.startswith("Mozilla/5.0"))
+
+    def test_hoandduck_site_url(self):
+        from seo_worker.core import read_config
+        cfg = read_config(Path(__file__).parent.parent / "sites/hoandduck/site.yml")
+        self.assertEqual(cfg["site"]["url"], "https://hoandduck.com/")
