@@ -17,7 +17,7 @@ schedule:
   interval_seconds: 86400
 programmatic_templates:
   - name: core Life in the UK landing pages
-    path_pattern: "^/(?:practice-test|life-in-the-uk-practice-test|life-in-the-uk-mock-test|free-life-in-the-uk-test)/?$"
+    path_pattern: "^/(?:test|practice-test|life-in-the-uk-practice-test|life-in-the-uk-mock-test|free-life-in-the-uk-test)/?$"
   - name: handbook chapter guides
     path_pattern: "^/life-in-the-uk-test-chapters(?:/.*)?$"
   - name: sample questions
