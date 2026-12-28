@@ -1,0 +1,20 @@
+site:
+  name: "Bookmark Keeper"
+  url: https://tidy.zenkio.uk/
+  target_market: United Kingdom
+  country_code: GB
+  language: en-GB
+  search_engine: google.co.uk
+  hreflang: en-GB
+crawl:
+  max_pages: 20
+  delay_seconds: 1.0
+  timeout_seconds: 20
+  respect_robots: true
+  user_agent: "Mozilla/5.0 (compatible; BookmarkKeeperSEOAudit/1.0; polite site audit)"
+  database: .seo-worker/tidy.sqlite3
+schedule:
+  interval_seconds: 86400
+programmatic_templates:
+  - name: core legal and policy pages
+    path_pattern: "^/(?:privacy|terms|refund|acceptable-use)/?$"

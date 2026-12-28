@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from seo_worker.core import DocumentParser, Page, audit, persist, history, content_gaps, compare_previous, apply_local_fixes, discover_urls, is_page_url
+from seo_worker.core import DocumentParser, Page, audit, persist, history, content_gaps, compare_previous, apply_local_fixes, discover_urls, is_page_url, resolve_seed
 from seo_worker.ai import AIWriter
 
 class ParserTests(unittest.TestCase):
@@ -107,7 +107,7 @@ class PartialReadTests(unittest.TestCase):
             def read(self, n): raise http.client.IncompleteRead(b"<title>Partial</title>", 50)
             def __enter__(self): return self
             def __exit__(self, *a): return False
-        f = PoliteFetcher("ua", 0, 5, respect_robots=False)
+        f = PoliteFetcher("ua", 0, 5, respect_robots=False, curl_fallback=False)
         with mock.patch("urllib.request.urlopen", return_value=Resp()):
             page = f.fetch("https://x.test/")
         self.assertEqual(page.title, "Partial")
@@ -121,3 +121,32 @@ class PartialReadTests(unittest.TestCase):
         from seo_worker.core import read_config
         cfg = read_config(Path(__file__).parent.parent / "sites/hoandduck/site.yml")
         self.assertEqual(cfg["site"]["url"], "https://hoandduck.com/")
+
+
+class RedirectSeedTests(unittest.TestCase):
+    class Fetcher:
+        _robots = {}
+        def allowed(self, url): return True
+        def fetch(self, url):
+            if url == "https://old.example.org/":
+                return Page(url, 200, "https://new.example.com/", 1, content_type="text/html")
+            if url == "https://new.example.com/":
+                return Page(url, 200, url, 1, "T", links=["https://new.example.com/a", "https://old.example.org/x"], content_type="text/html")
+            return Page(url, 200, url, 1, content_type="text/html")
+
+    def test_seed_redirect_crawls_final_host(self):
+        f = self.Fetcher()
+        base, redirect = resolve_seed("https://old.example.org/", f)
+        self.assertEqual(base, "https://new.example.com/")
+        self.assertIsNotNone(redirect)
+        self.assertEqual(discover_urls(base, f, 10), ["https://new.example.com/", "https://new.example.com/a"])
+
+    def test_non_redirect_seed_unchanged(self):
+        base, redirect = resolve_seed("https://new.example.com/", self.Fetcher())
+        self.assertEqual(base, "https://new.example.com/")
+        self.assertIsNone(redirect)
+
+    def test_audit_does_not_audit_cross_host_stub(self):
+        stub = Page("https://old.example.org/", 200, "https://new.example.com/", 1, content_type="text/html")
+        issues = audit([stub], {"site": {"url": "https://new.example.com/"}})
+        self.assertEqual([(i["severity"], i["category"]) for i in issues], [("low", "redirect")])

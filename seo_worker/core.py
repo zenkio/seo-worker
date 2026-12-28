@@ -4,7 +4,9 @@ import json
 import os
 import html
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +38,7 @@ class Page:
     text: str = ""
     error: str = ""
     content_type: str = ""
+    truncated: bool = False
 
 
 class DocumentParser(HTMLParser):
@@ -109,13 +112,73 @@ def read_limited(response, limit: int) -> bytes:
         return bytes(exc.partial)
 
 
+MAX_BODY_BYTES = 2_000_000
+MAX_RESUME_ATTEMPTS = 8
+
+
+def read_chunk(response, limit: int) -> Tuple[bytes, bool]:
+    """Like read_limited, but also reports whether the read ended with IncompleteRead."""
+    try:
+        return response.read(limit), False
+    except http.client.IncompleteRead as exc:
+        return bytes(exc.partial), True
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    try: return int(str(value).strip())
+    except (TypeError, ValueError): return None
+
+
+def parse_content_range(value: str) -> Tuple[Optional[int], Optional[int]]:
+    """Parse 'bytes START-END/TOTAL' into (start, total); either may be None."""
+    m = re.match(r"\s*bytes\s+(\d+)-(\d+)/(\d+|\*)", value or "", re.I)
+    if not m: return None, None
+    return int(m.group(1)), (None if m.group(3) == "*" else int(m.group(3)))
+
+
+@dataclass
+class RawResponse:
+    status: int = 0
+    final_url: str = ""
+    content_type: str = ""
+    body: bytes = b""
+    truncated: bool = False
+    error: str = ""
+
+
+def parse_sitemap_locs(body: bytes) -> List[str]:
+    """Extract <loc> URLs. Falls back to regex over partial text when the XML is unparseable."""
+    try:
+        root = ET.fromstring(body)
+        return [n.text.strip() for n in root.iter() if n.tag.endswith("loc") and n.text and n.text.strip()]
+    except ET.ParseError:
+        text = body.decode("utf-8", "replace")
+        locs = re.findall(r"<(?:\w+:)?loc>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</(?:\w+:)?loc>", text, re.I | re.S)
+        return [html.unescape(u) for u in locs if u]
+
+
+CURL_MARKER = b"\n@@SEOW-CURL@@"
+CURL_MAX_REDIRS = 10
+
+
+def valid_fetch_url(url: Any) -> bool:
+    """Gate for handing a URL to a subprocess: http/https only, a host, no whitespace/control chars, no leading dash."""
+    if not isinstance(url, str) or not url or url.startswith("-"): return False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in url): return False
+    try: parts = urllib.parse.urlsplit(url)
+    except ValueError: return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
 class PoliteFetcher:
-    def __init__(self, user_agent: str, delay: float, timeout: float, respect_robots: bool = True):
+    def __init__(self, user_agent: str, delay: float, timeout: float, respect_robots: bool = True, curl_fallback: bool = True):
         self.user_agent = user_agent
+        self.curl_fallback = curl_fallback
         self.delay = delay
         self.timeout = timeout
         self.respect_robots = respect_robots
         self._last = 0.0
+        self._cache: Dict[str, Page] = {}
         self._robots: Dict[str, urllib.robotparser.RobotFileParser] = {}
 
     def allowed(self, url: str) -> bool:
@@ -132,27 +195,131 @@ class PoliteFetcher:
             self._robots[origin] = parser
         return self._robots[origin].can_fetch(self.user_agent, url)
 
-    def fetch(self, url: str) -> Page:
-        if not self.allowed(url): return Page(url, 0, url, 0, error="blocked by robots.txt")
+    def _sleep_politely(self) -> None:
         wait = self.delay - (time.monotonic() - self._last)
         if wait > 0: time.sleep(wait)
-        started = time.monotonic(); status = 0; final = url; body = b""; error = ""; content_type = ""
+
+    def _curl_fetch(self, url: str, accept: str) -> Optional[RawResponse]:
+        """Transport-only retry of an already-approved fetch via the curl binary (no shell, argv list).
+
+        Returns None when curl is unavailable, the URL is not safe to pass, or curl failed."""
+        curl = shutil.which("curl")
+        if not curl or not valid_fetch_url(url): return None
+        timeout = max(1, int(self.timeout))
+        argv = [curl, "-q", "-sS", "-L", "--max-redirs", str(CURL_MAX_REDIRS),
+                "--proto", "=http,https", "--proto-redir", "=http,https", "--compressed",
+                "--connect-timeout", str(timeout), "--max-time", str(timeout * 2),
+                "--max-filesize", str(MAX_BODY_BYTES), "-A", self.user_agent, "-H", f"Accept: {accept}",
+                "-w", "\n@@SEOW-CURL@@%{http_code}\t%{url_effective}\t%{content_type}", "--", url]
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                status = response.status; final = response.geturl(); content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower(); body = read_limited(response, 2_000_000)
-        except urllib.error.HTTPError as exc:
-            status = exc.code; final = exc.geturl()
-            try: body = read_limited(exc, 2_000_000); content_type = exc.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-            except Exception: pass
-            error = str(exc)
-        except Exception as exc: error = str(exc)
+            proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                                  timeout=timeout * 2 + 5, check=False)
+        except Exception:
+            return None
+        out = proc.stdout or b""
+        idx = out.rfind(CURL_MARKER)
+        if idx < 0 or proc.returncode not in (0, 63): return None
+        try:
+            code, final, ctype = out[idx + len(CURL_MARKER):].decode("utf-8", "replace").split("\t", 2)
+            status = int(code)
+        except ValueError:
+            return None
+        if status <= 0: return None
+        body = out[:idx][:MAX_BODY_BYTES]
+        r = RawResponse(status, final or url, ctype.split(";", 1)[0].strip().lower(), body)
+        if status >= 400: r.error = f"HTTP {status}"
+        return r
+
+    def fetch_raw(self, url: str, accept: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8") -> RawResponse:
+        """urllib fetch; on transport failure (status 0, truncation, empty 200) retry once via curl if present."""
+        r = self._fetch_raw_urllib(url, accept)
+        failed = r.status == 0 or r.truncated or (r.status == 200 and not r.body)
+        if not (self.curl_fallback and failed): return r
+        alt = self._curl_fetch(url, accept)
         self._last = time.monotonic()
+        if alt is None: return r
+        if r.status == 0 or alt.status >= 400 or len(alt.body) >= len(r.body): return alt
+        return r
+
+    def _fetch_raw_urllib(self, url: str, accept: str) -> RawResponse:
+        """GET with resume: on truncation, re-request with Range from the current length.
+
+        Truncation = IncompleteRead, or fewer bytes than Content-Length / Content-Range total.
+        """
+        self._sleep_politely()
+        r = RawResponse(0, url)
+        total: Optional[int] = None
+        incomplete = False
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": self.user_agent, "Accept": accept})
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                r.status = response.status; r.final_url = response.geturl()
+                r.content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                total = _int_or_none(response.headers.get("Content-Length"))
+                r.body, incomplete = read_chunk(response, MAX_BODY_BYTES)
+        except urllib.error.HTTPError as exc:
+            r.status = exc.code; r.final_url = exc.geturl()
+            try: r.body = read_limited(exc, MAX_BODY_BYTES); r.content_type = exc.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            except Exception: pass
+            r.error = str(exc)
+            self._last = time.monotonic()
+            return r
+        except Exception as exc:
+            r.error = str(exc); self._last = time.monotonic()
+            return r
+
+        def short() -> bool:
+            return incomplete or (total is not None and len(r.body) < total)
+
+        attempts = 0
+        # Only resume successful full responses; body is capped at MAX_BODY_BYTES.
+        while r.status == 200 and short() and len(r.body) < MAX_BODY_BYTES and attempts < MAX_RESUME_ATTEMPTS:
+            attempts += 1
+            self._last = time.monotonic(); self._sleep_politely()
+            have = len(r.body)
+            # Resume sends User-Agent (+ Range) only: some origins ignore Range when Accept is present.
+            headers = {"User-Agent": self.user_agent}
+            if have: headers["Range"] = f"bytes={have}-"  # empty body: plain fresh GET
+            try:
+                req = urllib.request.Request(r.final_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    if response.status == 206:
+                        start, rtotal = parse_content_range(response.headers.get("Content-Range", ""))
+                        if start != have: continue  # not the bytes we asked for; never corrupt the body
+                        chunk, incomplete = read_chunk(response, MAX_BODY_BYTES - have)
+                        r.body += chunk
+                        if rtotal is not None: total = rtotal
+                        if not chunk and not incomplete and rtotal is None: break
+                    elif response.status == 200:
+                        # Full-body restart (Range ignored or fresh GET): adopt only if longer.
+                        chunk, inc2 = read_chunk(response, MAX_BODY_BYTES)
+                        if len(chunk) > have:
+                            r.body = chunk; incomplete = inc2
+                            total = _int_or_none(response.headers.get("Content-Length")) or total
+            except Exception:
+                continue  # keep the longest body seen and try again
+        r.body = r.body[:MAX_BODY_BYTES]
+        r.truncated = len(r.body) < MAX_BODY_BYTES and short() if r.status == 200 else False
+        if r.truncated:
+            r.error = r.error or f"truncated read: got {len(r.body)} of {total if total is not None else 'unknown'} bytes after {attempts} resume attempts"
+        self._last = time.monotonic()
+        return r
+
+    def fetch(self, url: str) -> Page:
+        # Cached for the run (including blocked/error pages) so discover + run don't refetch.
+        if url not in self._cache: self._cache[url] = self._fetch_uncached(url)
+        return self._cache[url]
+
+    def _fetch_uncached(self, url: str) -> Page:
+        if not self.allowed(url): return Page(url, 0, url, 0, error="blocked by robots.txt")
+        started = time.monotonic()
+        raw = self.fetch_raw(url)
+        status, final, body, error, content_type = raw.status, raw.final_url, raw.body, raw.error, raw.content_type
         p = DocumentParser(final)
         if not content_type or content_type in ("text/html", "application/xhtml+xml"):
             try: p.feed(body.decode("utf-8", "replace"))
             except Exception as exc: error = error or str(exc)
-        return Page(url, status, final, int((time.monotonic()-started)*1000), p.title.strip(), p.description, p.canonical, p.robots, p.headings, p.links, p.jsonld, p.text[:10000], error, content_type)
+        return Page(url, status, final, int((time.monotonic()-started)*1000), p.title.strip(), p.description, p.canonical, p.robots, p.headings, p.links, p.jsonld, p.text[:10000], error, content_type, raw.truncated)
 
 
 def read_config(path: Path) -> dict:
@@ -177,6 +344,17 @@ def is_page_url(url: str) -> bool:
     return not path.startswith("/cdn-cgi/l/email-protection")
 
 
+def resolve_seed(seed: str, fetcher: PoliteFetcher) -> Tuple[str, Optional[Page]]:
+    """Fetch the seed once. If it redirects to another host, return that final URL as the
+    effective crawl base plus the seed page (for reporting). Otherwise return (seed, None)."""
+    page = fetcher.fetch(seed)
+    if page.status and page.status < 400 and page.final_url and not same_site(page.final_url, seed):
+        final = urllib.parse.urldefrag(page.final_url)[0]
+        fetcher.allowed(final)  # load robots for the final origin so sitemap directives are honoured
+        return final, page
+    return seed, None
+
+
 def discover_urls(base: str, fetcher: PoliteFetcher, max_pages: int) -> List[str]:
     queue = deque([base]); seen: Set[str] = set(); found: List[str] = []
     origin = urllib.parse.urlsplit(base)
@@ -185,10 +363,10 @@ def discover_urls(base: str, fetcher: PoliteFetcher, max_pages: int) -> List[str
     if parser:
         for sm in parser.site_maps() or []:
             try:
-                req = urllib.request.Request(sm, headers={"User-Agent": fetcher.user_agent})
-                with urllib.request.urlopen(req, timeout=fetcher.timeout) as response: root = ET.fromstring(response.read(2_000_000))
-                for node in root.iter():
-                    if node.tag.endswith("loc") and node.text and same_site(node.text.strip(), base): queue.append(node.text.strip())
+                raw = fetcher.fetch_raw(sm, accept="application/xml,text/xml;q=0.9,*/*;q=0.8")
+                if raw.status >= 400: continue
+                for loc in parse_sitemap_locs(raw.body):
+                    if same_site(loc, base): queue.append(loc)
             except Exception: pass
     while queue and len(found) < max_pages:
         url = queue.popleft()
@@ -220,8 +398,18 @@ def audit(pages: List[Page], cfg: dict) -> List[dict]:
         for link in p.links:
             if link in urlset: inbound[link] += 1
     for p in pages:
-        if not p.status or p.status >= 400: add(p, "critical", "http", f"Page returned HTTP {p.status or 'error'}{': ' + p.error if p.error else ''}", "Check the route or server response."); continue
+        if not p.status:
+            # Transport failure / robots block: no HTTP evidence, so never critical http or broken_link.
+            add(p, "low", "fetch", f"Page could not be fetched (no HTTP status){': ' + p.error if p.error else ''}", "Re-run the crawl; verify the URL manually before treating it as broken."); continue
+        if p.status >= 400: add(p, "critical", "http", f"Page returned HTTP {p.status}{': ' + p.error if p.error else ''}", "Check the route or server response."); continue
+        if p.final_url and not same_site(p.final_url, p.url):
+            # Cross-host redirect: the response is the target's page, not this URL. Report only; never audit as a page.
+            add(p, "low", "redirect", f"Redirects to another host: {p.final_url}", "Point internal links and config at the final URL; this URL is not audited as a page.")
+            continue
         if p.final_url != p.url and p.final_url != p.url.rstrip("/"): add(p, "high", "redirect", f"Redirected to {p.final_url}", "Update internal links to the final URL and verify the redirect target.")
+        if p.truncated:
+            add(p,"low","fetch","Response was truncated and could not be fully retrieved"+(f" ({p.error})" if p.error else ""),"Re-run the crawl; metadata and content checks were skipped for this page to avoid false findings.")
+            continue
         if not p.title: add(p,"high","metadata","Missing title","Add a unique, descriptive title in the page template.")
         elif len(p.title)>60: add(p,"low","metadata",f"Title is {len(p.title)} characters","Review for clarity and likely search result truncation.")
         elif titles[p.title.lower()]>1: add(p,"high","metadata","Duplicate title","Make the title specific to this page.")
@@ -238,8 +426,8 @@ def audit(pages: List[Page], cfg: dict) -> List[dict]:
         except Exception: add(p,"medium","structured_data","Invalid JSON-LD","Validate the JSON-LD script syntax.")
         for link in p.links:
             target = page_by_url.get(link)
-            if target and (not target.status or target.status >= 400):
-                add(p,"high","broken_link",f"Internal link returns HTTP {target.status or 'error'}: {link}","Update or remove the link.")
+            if target and target.status >= 400:  # a real HTTP status is required as evidence
+                add(p,"high","broken_link",f"Internal link returns HTTP {target.status}: {link}","Update or remove the link.")
         if inbound[p.url]==0 and p.url.rstrip("/") not in (cfg["site"]["url"].rstrip("/"),): add(p,"low","internal_link","Page has no inbound internal links","Link to this page from a relevant, crawlable page.")
         if not p.text: add(p,"high","content","No readable server-rendered text found","Check server rendering and crawler access.")
     return issues
@@ -329,7 +517,7 @@ def suggestions(pages: List[Page], repo: Optional[Path]) -> list:
     if repo:
         result.append({"type":"repo_review","path":str(repo),"message":"Use the audit URLs and categories to locate the owning templates; no files were changed."})
     for p in pages:
-        if not p.title: result.append({"type":"patch_suggestion","url":p.url,"suggestion":"Add a unique <title> in the page template."})
+        if not p.title and not p.truncated: result.append({"type":"patch_suggestion","url":p.url,"suggestion":"Add a unique <title> in the page template."})
     return result
 
 
@@ -339,7 +527,7 @@ def apply_local_fixes(repo: Path, pages: List[Page], base_url: str) -> list:
     root=repo.resolve()
     applied=[]
     for page in pages:
-        if not page.status or page.status >= 400 or page.canonical: continue
+        if not page.status or page.status >= 400 or page.canonical or page.truncated: continue
         parts=urllib.parse.urlsplit(page.url)
         if parts.netloc.lower()!=urllib.parse.urlsplit(base_url).netloc.lower(): continue
         relative=parts.path.lstrip("/")
@@ -372,20 +560,23 @@ def run(config_path: Path, output_dir: Path, repo: Optional[Path]=None, apply: b
     cfg=read_config(config_path); site=cfg["site"]; crawl=cfg["crawl"]
     agent=crawl.get("user_agent",DEFAULT_USER_AGENT)
     f=PoliteFetcher(agent,float(crawl.get("delay_seconds",1)),float(crawl.get("timeout_seconds",15)),bool(crawl.get("respect_robots",True)))
-    urls=discover_urls(site["url"],f,int(crawl["max_pages"]))
+    base_url,seed_redirect=resolve_seed(site["url"],f)
+    urls=discover_urls(base_url,f,int(crawl["max_pages"]))
     pages=[]
     # Avoid fetching root twice if it was used for discovery by allowing crawl pages to remeasure. This is intentional per run.
     for u in urls: pages.append(f.fetch(u))
-    issues=audit(pages,cfg)
-    origin=urllib.parse.urlsplit(site["url"])
+    issues=audit(pages,{**cfg,"site":{**site,"url":base_url}})
+    if seed_redirect:
+        issues.append({"url":site["url"],"severity":"low","category":"redirect","message":f"Configured site.url redirects to {base_url}; crawled the final host instead.","suggestion":"Update site.url in the config to the final URL."})
+    origin=urllib.parse.urlsplit(base_url)
     base=f"{origin.scheme}://{origin.netloc}"
     for path, label in (("/robots.txt", "robots"), ("/sitemap.xml", "sitemap"), ("/llms.txt", "llms_txt")):
         resource=f"{base}{path}"
         resource_page=f.fetch(resource)
         if resource_page.status == 404 or resource_page.error and "404" in resource_page.error:
             issues.append({"url":resource,"severity":"low","category":label,"message":f"{path} returned 404.","suggestion":f"Review whether {path} is useful for this site."})
-    applied=apply_local_fixes(repo,pages,site["url"]) if apply and repo else []
-    gaps=content_gaps(cfg,pages); issues.extend({"url":site["url"],"severity":"low","category":g["type"],"message":g["message"],"suggestion":"Review the configured template and seed pages."} for g in gaps)
+    applied=apply_local_fixes(repo,pages,base_url) if apply and repo else []
+    gaps=content_gaps(cfg,pages); issues.extend({"url":base_url,"severity":"low","category":g["type"],"message":g["message"],"suggestion":"Review the configured template and seed pages."} for g in gaps)
     db=Path(crawl.get("database",".seo-worker/state.sqlite3")); rid=persist(db,pages,issues)
     sev=Counter(i["severity"] for i in issues); cat=Counter(i["category"] for i in issues)
     cmpd=compare_previous(db,rid,pages,issues)
