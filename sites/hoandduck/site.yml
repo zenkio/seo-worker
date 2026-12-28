@@ -22,3 +22,9 @@ programmatic_templates:
     path_pattern: "^/life-in-the-uk-test-chapters(?:/.*)?$"
   - name: sample questions
     path_pattern: "^/questions/?$"
+known_exceptions:
+  # Intentional noindex app shell per owner + Gemini/ChatGPT cross-ref 28 Dec 2026;
+  # not a search landing page. Revisit if the story ecosystem proves search demand.
+  - path: /home/
+    category: indexing
+    reason: "intentional noindex app shell per owner+Gemini/ChatGPT cross-ref 28 Dec 2026, not a search landing page, revisit if story ecosystem proves search demand"
