@@ -430,7 +430,24 @@ def audit(pages: List[Page], cfg: dict) -> List[dict]:
                 add(p,"high","broken_link",f"Internal link returns HTTP {target.status}: {link}","Update or remove the link.")
         if inbound[p.url]==0 and p.url.rstrip("/") not in (cfg["site"]["url"].rstrip("/"),): add(p,"low","internal_link","Page has no inbound internal links","Link to this page from a relevant, crawlable page.")
         if not p.text: add(p,"high","content","No readable server-rendered text found","Check server rendering and crawler access.")
-    return issues
+    return _apply_known_exceptions(issues, cfg)
+
+
+def _apply_known_exceptions(issues: List[dict], cfg: dict) -> List[dict]:
+    """Drop findings documented in cfg['known_exceptions'] ({path, category, reason}).
+
+    A finding is suppressed only when the page URL path equals the exception path
+    exactly and the category matches. Malformed entries are ignored."""
+    exceptions = cfg.get("known_exceptions") if isinstance(cfg, dict) else None
+    if not isinstance(exceptions, list):
+        return issues
+    keys = set()
+    for e in exceptions:
+        if isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("category"), str) and e["path"] and e["category"]:
+            keys.add((e["path"], e["category"]))
+    if not keys:
+        return issues
+    return [i for i in issues if (urllib.parse.urlparse(i["url"]).path, i["category"]) not in keys]
 
 
 def optional_integrations(cfg: dict, urls: List[str]) -> dict:
