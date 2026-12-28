@@ -28,3 +28,11 @@ known_exceptions:
   - path: /home/
     category: indexing
     reason: "intentional noindex app shell per owner+Gemini/ChatGPT cross-ref 28 Dec 2026, not a search landing page, revisit if story ecosystem proves search demand"
+  # Intentional noindex story pages per owner + Gemini/ChatGPT cross-ref 28 Dec 2026
+  # (conditional indexing: built and linked, not search landing pages in v1).
+  - path: /stories/wanda-tv-licence/
+    category: indexing
+    reason: "intentional noindex fun-extra story, exam:false, no story source beyond title; revisit if story pages prove search demand"
+  - path: /stories/government-questions-carousel/
+    category: indexing
+    reason: "intentional noindex carousel story, no video/cover/story text, thin; revisit when real content exists"
