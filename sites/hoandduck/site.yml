@@ -36,3 +36,23 @@ known_exceptions:
   - path: /stories/government-questions-carousel/
     category: indexing
     reason: "intentional noindex carousel story, no video/cover/story text, thin; revisit when real content exists"
+  # Intentional noindex quiz pages per cross-ref evidence gate 28 Dec 2026:
+  # interactive memory-quiz steps, absent from sitemap, not search landing pages.
+  - path: /memory/government/q1/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
+  - path: /memory/government/q2/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
+  - path: /memory/government/q3/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
+  - path: /memory/government/q4/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
+  - path: /memory/government/q5/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
+  - path: /memory/government/q6/
+    category: indexing
+    reason: "intentional noindex quiz page, absent from sitemap, not a search landing page; cross-ref evidence gate 28 Dec 2026"
