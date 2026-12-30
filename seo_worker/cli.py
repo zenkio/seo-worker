@@ -4,7 +4,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from .core import run
+from .core import run, write_failure_status
 
 
 def main() -> None:
@@ -23,9 +23,13 @@ def main() -> None:
     while True:
         try:
             result=run(config,output,repo,args.apply)
-            print(f"Run {result['run_id']}: {len(result['pages'])} pages, {len(result['issues'])} findings. Reports: {output}")
+            s=result["summary"]
+            print(f"{s['state']} run {result['run_id']}: {len(result['pages'])} pages, {s['actionable_findings']} actionable findings, {s['suppressed_findings']} suppressed. Reports: {output}")
+            if s["state"]=="BLOCKED" and not args.daemon: sys.exit(2)
         except Exception as exc:
-            print(f"SEO run failed: {exc}",file=sys.stderr)
+            print(f"FAILED-STALE: SEO run failed: {exc}",file=sys.stderr)
+            try: write_failure_status(output,config,exc)
+            except Exception: pass
             if not args.daemon: raise
         if not args.daemon: break
         import yaml
