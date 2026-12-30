@@ -386,6 +386,17 @@ def discover_urls(base: str, fetcher: PoliteFetcher, max_pages: int) -> List[str
 
 
 def audit(pages: List[Page], cfg: dict) -> List[dict]:
+    """Actionable findings only (known-exception suppressions removed). See audit_detailed for the suppressed list."""
+    return audit_detailed(pages, cfg)[0]
+
+
+def audit_detailed(pages: List[Page], cfg: dict) -> Tuple[List[dict], List[dict]]:
+    issues = _audit_raw(pages, cfg)
+    issues.extend(_exception_regressions(pages, cfg))
+    return split_known_exceptions(issues, cfg, pages)
+
+
+def _audit_raw(pages: List[Page], cfg: dict) -> List[dict]:
     issues: List[dict] = []
     def add(page: Page, severity: str, category: str, message: str, suggestion: str = ""):
         issues.append({"url": page.url, "severity": severity, "category": category, "message": message, "suggestion": suggestion})
@@ -430,24 +441,122 @@ def audit(pages: List[Page], cfg: dict) -> List[dict]:
                 add(p,"high","broken_link",f"Internal link returns HTTP {target.status}: {link}","Update or remove the link.")
         if inbound[p.url]==0 and p.url.rstrip("/") not in (cfg["site"]["url"].rstrip("/"),): add(p,"low","internal_link","Page has no inbound internal links","Link to this page from a relevant, crawlable page.")
         if not p.text: add(p,"high","content","No readable server-rendered text found","Check server rendering and crawler access.")
-    return _apply_known_exceptions(issues, cfg)
+    return issues
+
+
+# Finding types that are only hygiene on an intentional-noindex page; everything else (http, broken_link,
+# canonical, fetch/robots, redirect, indexing change, sitemap inclusion) stays actionable.
+EXCEPTION_SUPPRESSIBLE_CATEGORIES = ("metadata",)
+
+
+def _valid_exceptions(cfg: dict) -> List[dict]:
+    exceptions = cfg.get("known_exceptions") if isinstance(cfg, dict) else None
+    if not isinstance(exceptions, list):
+        return []
+    return [e for e in exceptions if isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("category"), str) and e["path"] and e["category"]]
+
+
+def _exception_regressions(pages: List[Page], cfg: dict) -> List[dict]:
+    """An 'indexing' exception documents an intentional noindex. If a healthy exception page is no longer
+    noindex, that is an unexpected index change and must be actionable."""
+    paths = {e["path"] for e in _valid_exceptions(cfg) if e["category"] == "indexing"}
+    out = []
+    for p in pages:
+        if (urllib.parse.urlparse(p.url).path in paths and p.status and p.status < 400 and not p.truncated
+                and (not p.final_url or same_site(p.final_url, p.url)) and "noindex" not in p.robots.lower()):
+            out.append({"url": p.url, "severity": "high", "category": "indexing", "regression": True, "message": "Known-exception page is no longer noindex (unexpected index change)",
+                        "suggestion": "Restore the intentional noindex or remove/revise the known_exceptions entry."})
+    return out
+
+
+def split_known_exceptions(issues: List[dict], cfg: dict, pages: Optional[List[Page]] = None) -> Tuple[List[dict], List[dict]]:
+    """Split findings into (actionable, suppressed) using cfg['known_exceptions'] ({path, category, reason, review_by}).
+
+    Explicit: suppressed when the URL path equals the exception path exactly and the category matches.
+    Implicit: metadata-hygiene findings (EXCEPTION_SUPPRESSIBLE_CATEGORIES) on a page whose path has an
+    'indexing' exception are suppressed while that page is actually noindex. Malformed entries are ignored."""
+    exceptions = _valid_exceptions(cfg)
+    if not exceptions:
+        return issues, []
+    explicit = {(e["path"], e["category"]) for e in exceptions}
+    indexing_paths = {e["path"] for e in exceptions if e["category"] == "indexing"}
+    noindex_urls = {p.url for p in pages if p.status and p.status < 400 and "noindex" in p.robots.lower()} if pages else set()
+    actionable, suppressed = [], []
+    for i in issues:
+        path = urllib.parse.urlparse(i["url"]).path
+        if i.get("regression"):
+            actionable.append(i); continue
+        if (path, i["category"]) in explicit:
+            why = "known exception"
+        elif i["category"] in EXCEPTION_SUPPRESSIBLE_CATEGORIES and path in indexing_paths and i["url"] in noindex_urls:
+            why = "metadata finding on intentional-noindex known-exception page"
+        else:
+            actionable.append(i); continue
+        suppressed.append({**i, "suppressed_reason": why, "exception_path": path})
+    return actionable, suppressed
 
 
 def _apply_known_exceptions(issues: List[dict], cfg: dict) -> List[dict]:
-    """Drop findings documented in cfg['known_exceptions'] ({path, category, reason}).
+    return split_known_exceptions(issues, cfg)[0]
 
-    A finding is suppressed only when the page URL path equals the exception path
-    exactly and the category matches. Malformed entries are ignored."""
-    exceptions = cfg.get("known_exceptions") if isinstance(cfg, dict) else None
-    if not isinstance(exceptions, list):
-        return issues
-    keys = set()
-    for e in exceptions:
-        if isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("category"), str) and e["path"] and e["category"]:
-            keys.add((e["path"], e["category"]))
-    if not keys:
-        return issues
-    return [i for i in issues if (urllib.parse.urlparse(i["url"]).path, i["category"]) not in keys]
+
+def exception_review_issues(cfg: dict, base_url: str, today: Optional[Any] = None) -> List[dict]:
+    """Actionable finding for each exception whose review_by date has passed (or is unparseable)."""
+    from datetime import date
+    today = today or datetime.now(timezone.utc).date()
+    out = []
+    for e in _valid_exceptions(cfg):
+        rb = e.get("review_by")
+        if rb is None: continue
+        try: due = rb if isinstance(rb, date) and not isinstance(rb, datetime) else date.fromisoformat(str(rb))
+        except ValueError: due = None
+        if due is None or due < today:
+            out.append({"url": base_url, "severity": "low", "category": "exception_review", "message": f"known_exceptions entry {e['path']} review_by {rb} is {'invalid' if due is None else 'overdue'}", "suggestion": "Re-confirm the exception with the owner and update review_by."})
+    return out
+
+
+def sitemap_exception_issues(f: "PoliteFetcher", base_url: str, cfg: dict) -> List[dict]:
+    """A documented intentional-noindex page must not be listed in the sitemap."""
+    paths = {e["path"] for e in _valid_exceptions(cfg) if e["category"] == "indexing"}
+    if not paths: return []
+    origin = urllib.parse.urlsplit(base_url); root = f"{origin.scheme}://{origin.netloc}"
+    parser = f._robots.get(root)
+    queue = list(parser.site_maps() or []) if parser else []
+    queue.append(root + "/sitemap.xml")
+    seen: Set[str] = set(); found: Set[str] = set(); out = []
+    while queue and len(seen) < 20:
+        sm = urllib.parse.urldefrag(queue.pop(0))[0]
+        if sm in seen or not same_site(sm, base_url): continue
+        seen.add(sm)
+        try: raw = f.fetch_raw(sm, accept="application/xml,text/xml;q=0.9,*/*;q=0.8")
+        except Exception: continue
+        if raw.status >= 400 or not raw.body: continue
+        for loc in parse_sitemap_locs(raw.body):
+            if urllib.parse.urlparse(loc).path.lower().endswith(".xml"): queue.append(loc)
+            elif same_site(loc, base_url) and urllib.parse.urlparse(loc).path in paths and loc not in found:
+                found.add(loc)
+                out.append({"url": loc, "severity": "high", "category": "sitemap", "message": "Intentional-noindex known-exception page is listed in the sitemap", "suggestion": "Remove the page from the sitemap or drop the exception."})
+    return out
+
+
+RUN_STATES = ("SUCCESS", "SUCCESS_WITH_FINDINGS", "BLOCKED", "FAILED-STALE")
+
+
+def run_state(pages: List[Page], actionable: int) -> str:
+    """Fail closed: a run with no healthy (status <400) page is BLOCKED and never reads as clean."""
+    if not any(p.status and p.status < 400 for p in pages):
+        return "BLOCKED"
+    return "SUCCESS_WITH_FINDINGS" if actionable else "SUCCESS"
+
+
+def write_failure_status(output_dir: Path, config_path: Path, exc: BaseException) -> dict:
+    """Record a failed run beside the (now stale) previous report so it can never be read as 0 findings."""
+    status = {"state": "FAILED-STALE", "checked_at": datetime.now(timezone.utc).isoformat(), "config": str(config_path),
+              "error": f"{type(exc).__name__}: {exc}", "actionable_findings": None, "suppressed_findings": None,
+              "note": "Run failed; any report.json in this directory is from an earlier run and is stale."}
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir/"status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
+    return status
 
 
 def optional_integrations(cfg: dict, urls: List[str]) -> dict:
@@ -582,7 +691,9 @@ def run(config_path: Path, output_dir: Path, repo: Optional[Path]=None, apply: b
     pages=[]
     # Avoid fetching root twice if it was used for discovery by allowing crawl pages to remeasure. This is intentional per run.
     for u in urls: pages.append(f.fetch(u))
-    issues=audit(pages,{**cfg,"site":{**site,"url":base_url}})
+    issues,suppressed=audit_detailed(pages,{**cfg,"site":{**site,"url":base_url}})
+    issues.extend(sitemap_exception_issues(f,base_url,cfg))
+    issues.extend(exception_review_issues(cfg,base_url))
     if seed_redirect:
         issues.append({"url":site["url"],"severity":"low","category":"redirect","message":f"Configured site.url redirects to {base_url}; crawled the final host instead.","suggestion":"Update site.url in the config to the final URL."})
     origin=urllib.parse.urlsplit(base_url)
@@ -597,15 +708,21 @@ def run(config_path: Path, output_dir: Path, repo: Optional[Path]=None, apply: b
     db=Path(crawl.get("database",".seo-worker/state.sqlite3")); rid=persist(db,pages,issues)
     sev=Counter(i["severity"] for i in issues); cat=Counter(i["category"] for i in issues)
     cmpd=compare_previous(db,rid,pages,issues)
-    summary={"schema_version":1,"site":site["url"],"site_name":site.get("name",""),"run_id":rid,"generated_at":datetime.now(timezone.utc).isoformat(),"pages_crawled":len(pages),"findings_total":len(issues),"findings_by_severity":dict(sev),"findings_by_category":dict(cat),"new_findings":cmpd.get("new_findings") if cmpd.get("available") else None,"resolved_findings":cmpd.get("resolved_findings") if cmpd.get("available") else None,"search_console_connected":bool(os.environ.get("GSC_ACCESS_TOKEN"))}
-    data={"summary":summary,"run_id":rid,"site":site["url"],"generated_at":datetime.now(timezone.utc).isoformat(),"pages":[asdict(p) for p in pages],"issues":issues,"content_gaps":gaps,"history":history(db),"comparison":cmpd,"suggestions":suggestions(pages,repo),"applied_local_fixes":applied,"apply_mode":bool(apply),**optional_integrations(cfg,urls)}
+    state=run_state(pages,len(issues)); checked_at=datetime.now(timezone.utc).isoformat()
+    summary={"schema_version":2,"state":state,"checked_at":checked_at,"properties_checked":sorted({site["url"],base_url}),"actionable_findings":len(issues),"suppressed_findings":len(suppressed),"suppressed_by_category":dict(Counter(i["category"] for i in suppressed)),"site":site["url"],"site_name":site.get("name",""),"run_id":rid,"generated_at":datetime.now(timezone.utc).isoformat(),"pages_crawled":len(pages),"findings_total":len(issues),"findings_by_severity":dict(sev),"findings_by_category":dict(cat),"new_findings":cmpd.get("new_findings") if cmpd.get("available") else None,"resolved_findings":cmpd.get("resolved_findings") if cmpd.get("available") else None,"search_console_connected":bool(os.environ.get("GSC_ACCESS_TOKEN"))}
+    data={"summary":summary,"run_id":rid,"site":site["url"],"generated_at":datetime.now(timezone.utc).isoformat(),"pages":[asdict(p) for p in pages],"issues":issues,"suppressed":suppressed,"content_gaps":gaps,"history":history(db),"comparison":cmpd,"suggestions":suggestions(pages,repo),"applied_local_fixes":applied,"apply_mode":bool(apply),**optional_integrations(cfg,urls)}
     output_dir.mkdir(parents=True,exist_ok=True)
     (output_dir/"report.json").write_text(json.dumps(data,indent=2),encoding="utf-8")
-    lines=[f"# SEO report: {site.get('name',site['url'])}","",f"Run {rid} · {len(pages)} pages · {len(issues)} findings","", "## Findings", ""]
+    lines=[f"# SEO report: {site.get('name',site['url'])}","",f"State: **{state}** · checked {checked_at}","",f"Run {rid} · {len(pages)} pages · {len(issues)} actionable findings · {len(suppressed)} suppressed (documented known exceptions)","", "## Findings", ""]
+    if state=="BLOCKED": lines += ["**BLOCKED: no page was fetched successfully. This is not a clean result and is not evidence of a healthy site.**",""]
     if issues:
         for i in sorted(issues,key=lambda x:{"critical":0,"high":1,"medium":2,"low":3}.get(x["severity"],4)):
             lines.append(f"- **{i['severity'].upper()} · {i['category']}** [{i['url']}]({i['url']}): {i['message']}"+(f" Suggested next step: {i['suggestion']}" if i.get("suggestion") else ""))
+    elif state=="BLOCKED": lines.append("No findings could be evaluated.")
     else: lines.append("No rule findings for the pages crawled.")
+    if suppressed:
+        lines += ["", "## Suppressed (documented known exceptions)", ""]
+        lines.extend(f"- {i['category']} [{i['url']}]({i['url']}): {i['message']} ({i['suppressed_reason']})" for i in suppressed)
     lines += ["", "## Comparison with previous run", ""]
     cmp=data["comparison"]
     if cmp["available"]:
@@ -622,6 +739,7 @@ def run(config_path: Path, output_dir: Path, repo: Optional[Path]=None, apply: b
     lines += ["", "## Safety", "", "The crawler never changes the live site. Apply mode only adds missing canonical tags to exact-match static HTML files inside the supplied local repository.",""]
     (output_dir/"report.md").write_text("\n".join(lines),encoding="utf-8")
     items="".join('<li><b>%s · %s</b> <a href="%s">%s</a>: %s</li>'%(html.escape(i["severity"]),html.escape(i["category"]),html.escape(i["url"],quote=True),html.escape(i["url"]),html.escape(i["message"])) for i in issues)
-    html_report="<!doctype html><meta charset='utf-8'><title>SEO report</title><style>body{font:16px system-ui;max-width:1000px;margin:3rem auto;padding:0 1rem}li{margin:.7rem 0}</style><h1>SEO report</h1><p>Run %s · %d pages · %d findings</p><ul>%s</ul>"%(rid,len(pages),len(issues),items)
+    html_report="<!doctype html><meta charset='utf-8'><title>SEO report</title><style>body{font:16px system-ui;max-width:1000px;margin:3rem auto;padding:0 1rem}li{margin:.7rem 0}</style><h1>SEO report</h1><p>State %s · Run %s · %d pages · %d actionable findings · %d suppressed</p><ul>%s</ul>"%(state,rid,len(pages),len(issues),len(suppressed),items)
     (output_dir/"report.html").write_text(html_report,encoding="utf-8")
+    (output_dir/"status.json").write_text(json.dumps({k:summary[k] for k in ("state","checked_at","properties_checked","pages_crawled","actionable_findings","suppressed_findings","run_id")},indent=2),encoding="utf-8")
     return data
