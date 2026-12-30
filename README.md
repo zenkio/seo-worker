@@ -78,6 +78,14 @@ The project is MIT licensed. See [LICENSE](LICENSE).
 
 `report.json` starts with a stable `summary` object (`schema_version` 1): site, run id, timestamp, pages crawled, findings total, counts by severity and category, new and resolved findings since the previous run, and whether Search Console is connected. Other agents should read `summary` for daily snapshots and `issues` for detail.
 
+### Run state (fail closed)
+
+`summary.state` (also written to `status.json` beside the report) is one of `SUCCESS`, `SUCCESS_WITH_FINDINGS`, `BLOCKED` (no page fetched with a status below 400; the CLI exits 2 and the report says it is not a clean result) or `FAILED-STALE` (the run raised; `status.json` is overwritten with the error and null counts, and any `report.json` left there is stale). Per-run evidence fields in `summary` (schema_version 2): `checked_at`, `properties_checked`, `pages_crawled`, `actionable_findings`, `suppressed_findings`, `suppressed_by_category`. `findings_total` is kept and equals `actionable_findings`. Suppressed items are listed in `report.json` under `suppressed` and in a report.md section.
+
+### Known exceptions
+
+`known_exceptions` in a site config lists intentional deviations: `path` (exact), `category`, `reason` and `review_by` (YYYY-MM-DD; an overdue or invalid date raises an actionable `exception_review` finding). An `indexing` exception suppresses the noindex finding and, while the page is actually noindex, its metadata-hygiene findings (missing/long/duplicate title or description); these are counted as suppressed, not dropped silently. These stay actionable: 5xx/404, broken internal links, missing or wrong canonical, robots/fetch failures, the page no longer being noindex, and the page appearing in the sitemap. Current exceptions in `sites/hoandduck/site.yml` have `review_by: 2027-02-01`.
+
 ## Scope rules
 
 The worker only crawls the configured site and reports. It never submits to Search Console, directories or other sites. Fixes go through pull requests on the site's own repository, reviewed and tested before publishing. Site-specific files live under `sites/<name>/`; the engine code has no site-specific paths.
